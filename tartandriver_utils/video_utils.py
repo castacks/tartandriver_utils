@@ -967,21 +967,11 @@ def render_kitti_video_with_hud(
     if not pngs:
         return _render_without_hud()
 
-    timestamps_fp = os.path.join(frames_dir, "timestamps.txt")
-    if os.path.exists(timestamps_fp):
-        frame_ts = np.loadtxt(timestamps_fp)
-        frame_ts = np.atleast_1d(frame_ts).astype(np.float64)
-    else:
+    frame_ts = _load_frame_timestamps(frames_dir, pngs)
+    if frame_ts is None:
         if fps is None or fps <= 0:
             fps = 10.0
         frame_ts = np.arange(len(pngs), dtype=np.float64) / fps
-
-    if len(frame_ts) != len(pngs):
-        print(
-            f"  [overlay] timestamp count mismatch for {frames_dir} "
-            f"({len(frame_ts)} timestamps for {len(pngs)} frames); rendering without HUD."
-        )
-        return _render_without_hud()
 
     with Image.open(pngs[0]) as img:
         canvas_size = img.size
@@ -1079,16 +1069,43 @@ def _nearest_by_timestamp(src_ts, query_ts):
     return order[np.where(use_left, left, right)]
 
 
+def _placeholder_frame(size, tmp_root):
+    """A fully-transparent RGBA frame, shared by every "inset has no capture near
+    this instant" slot in an aligned PiP stream, sized to match its real frames."""
+    path = os.path.join(tmp_root, "_pip_no_coverage.png")
+    if not os.path.exists(path):
+        os.makedirs(tmp_root, exist_ok=True)
+        Image.new("RGBA", size, (0, 0, 0, 0)).save(path)
+    return path
+
+
 def _timestamp_align_dir(inset_files, inset_ts, main_ts, tmp_root, name):
-    """Symlink inset frames into `tmp_root/name/%08d.png` so index i is the inset capture nearest in real time to main frame i (not just index i)."""
+    """Symlink inset frames into `tmp_root/name/%08d.png` so index i is the inset
+    capture nearest in real time to main frame i (not just index i). Main frames
+    with no inset capture within roughly one inset frame period (the inset stream
+    doesn't cover that span -- e.g. it started late, ended early, or dropped out)
+    get a transparent placeholder instead of the nearest-but-stale real frame, so
+    the inset disappears for that span rather than freezing on an unrelated instant.
+    """
     aligned_dir = os.path.join(tmp_root, name)
     os.makedirs(aligned_dir, exist_ok=True)
     nearest = _nearest_by_timestamp(inset_ts, main_ts)
-    for out_i, src_i in enumerate(nearest):
+    gaps = np.abs(inset_ts[nearest] - main_ts)
+    sorted_ts = np.sort(inset_ts)
+    period = np.median(np.diff(sorted_ts)) if len(sorted_ts) > 1 else 0.1
+    max_gap = max(3 * period, 0.5)
+    placeholder = None
+    for out_i, (src_i, gap) in enumerate(zip(nearest, gaps)):
         dst = os.path.join(aligned_dir, f"{out_i:08d}.png")
         if os.path.lexists(dst):
             os.remove(dst)
-        os.symlink(os.path.abspath(inset_files[src_i]), dst)
+        if gap > max_gap:
+            if placeholder is None:
+                with Image.open(inset_files[0]) as ref:
+                    placeholder = _placeholder_frame(ref.size, tmp_root)
+            os.symlink(os.path.abspath(placeholder), dst)
+        else:
+            os.symlink(os.path.abspath(inset_files[src_i]), dst)
     return aligned_dir
 
 
@@ -1148,13 +1165,18 @@ def _build_pip_filter(specs, input_offset, base_label):
     for k, s in enumerate(specs):
         idx = input_offset + k
         b = s["border"]
+        # format=rgba forces an alpha channel onto this inset's stream: real (opaque)
+        # frames just gain alpha=255, but a genuinely-transparent no-coverage
+        # placeholder (see _timestamp_align_dir) keeps its alpha=0, so overlay
+        # composites it as invisible instead of a solid frame.
         if b > 0:
             prep = (
                 f"[{idx}:v]scale={s['pw']}:-2,"
-                f"pad=iw+{2 * b}:ih+{2 * b}:{b}:{b}:color={s['border_color']}[pip{k}]"
+                f"pad=iw+{2 * b}:ih+{2 * b}:{b}:{b}:color={s['border_color']},"
+                f"format=rgba[pip{k}]"
             )
         else:
-            prep = f"[{idx}:v]scale={s['pw']}:-2[pip{k}]"
+            prep = f"[{idx}:v]scale={s['pw']}:-2,format=rgba[pip{k}]"
         segments.append(prep)
 
         c = cum.get(s["pos"], 0)
@@ -1203,6 +1225,24 @@ def _render_kitti_video_once(frames_dir, output_path=None, fps=None, overlay_dir
     n_frames = len(pngs)
     main_frame_ts = _load_frame_timestamps(frames_dir, pngs)
 
+    # ffmpeg's image2 demuxer needs one unbroken numeric run. A topic that legitimately
+    # doesn't cover the whole bag (e.g. thermal starting late or dropping out mid-run)
+    # leaves real gaps in the frame sequence; re-present just the frames that exist
+    # under contiguous names rather than let ffmpeg fail looking for the missing ones.
+    frame_idxs = [_frame_index(f) for f in pngs]
+    start_number = frame_idxs[0]
+    frame_source_dir = frames_dir
+    if frame_idxs != list(range(frame_idxs[0], frame_idxs[0] + len(frame_idxs))):
+        frame_source_dir = os.path.join(os.path.dirname(output_path) or ".",
+                                        ".render_tmp_" + os.path.splitext(os.path.basename(output_path))[0])
+        os.makedirs(frame_source_dir, exist_ok=True)
+        for out_i, src in enumerate(pngs):
+            dst = os.path.join(frame_source_dir, f"{out_i:08d}.png")
+            if os.path.lexists(dst):
+                os.remove(dst)
+            os.symlink(os.path.abspath(src), dst)
+        start_number = 0
+
     if fps is None and main_frame_ts is not None and len(main_frame_ts) > 1:
         fps = float(1.0 / np.median(np.diff(main_frame_ts)))
 
@@ -1219,8 +1259,8 @@ def _render_kitti_video_once(frames_dir, output_path=None, fps=None, overlay_dir
     cmd = [
         "ffmpeg", "-y",
         "-framerate", str(fps),
-        "-start_number", "0",
-        "-i", os.path.join(frames_dir, "%08d.png"),
+        "-start_number", str(start_number),
+        "-i", os.path.join(frame_source_dir, "%08d.png"),
     ]
 
     if overlay_dir is not None:
@@ -1315,6 +1355,8 @@ def _render_kitti_video_once(frames_dir, output_path=None, fps=None, overlay_dir
     finally:
         if pip_tmp_root and os.path.isdir(pip_tmp_root):
             shutil.rmtree(pip_tmp_root, ignore_errors=True)
+        if frame_source_dir != frames_dir and os.path.isdir(frame_source_dir):
+            shutil.rmtree(frame_source_dir, ignore_errors=True)
 
 
 def discover_kitti_image_dirs(dataset_dir):
