@@ -39,6 +39,12 @@ class YamlLoader(yaml.SafeLoader):
       'c': {'x': 42, 'y': ['General', 'Kenobi']}
     }
     ```
+
+    Env vars ($VAR / ${VAR}) are expanded in the file and every !include-d file.
+    Values tagged !secret are loaded as a Secret (see below):
+    ```
+    password: !secret $RTK_RENEGADE_PASS
+    ```
     """
 
     def __init__(self, stream):
@@ -48,17 +54,13 @@ class YamlLoader(yaml.SafeLoader):
         super(YamlLoader, self).__init__(stream)
         super(YamlLoader, self).add_constructor('!include', YamlLoader.include)
         super(YamlLoader, self).add_constructor('!listcat', YamlLoader.listcat)
+        super(YamlLoader, self).add_constructor('!secret', YamlLoader.secret)
 
     def include(self, node):
 
         filename = os.path.join(self._root, self.construct_scalar(node))
+        return load_yaml(filename)
 
-        with open(filename, "r") as f:
-            content = os.path.expandvars(f.read())
-        stream = io.StringIO(content)
-        stream.name = filename
-        return yaml.load(stream, YamlLoader)
-    
     def listcat(self, node):
         out = []
         #need this to work with w/ include and explicit
@@ -66,11 +68,65 @@ class YamlLoader(yaml.SafeLoader):
         for x in value:
             out.extend(x)
         return out
-        
+
+    def secret(self, node):
+        ref = self.construct_scalar(node)
+
+        # must be $VAR or ${VAR}
+        name = ref[1:].strip('{}') if ref.startswith('$') else ''
+        if not name.isidentifier():
+            raise yaml.constructor.ConstructorError(
+                None, None, "!secret {}: expected a single $VAR or ${{VAR}}".format(ref), node.start_mark)
+        if name not in os.environ:
+            raise yaml.constructor.ConstructorError(
+                None, None,
+                "!secret {}: env var not set (e.g. source docker/rtk_ntrip_creds.sh)".format(ref),
+                node.start_mark)
+        return Secret(os.environ[name], ref)
+
+
+class Secret(str):
+    """
+    A string loaded from a !secret env var reference. It IS the real value
+    (usable anywhere a str is), but remembers the reference (e.g.
+    '$RTK_RENEGADE_PASS') so it is never written out in plaintext:
+      - repr (and so printing a dict/config) shows <secret $RTK_RENEGADE_PASS>
+      - yaml.dump / yaml.safe_dump write it back as !secret $RTK_RENEGADE_PASS
+      - generate_tmuxp_config writes the reference into shell commands
+    str()/f-strings/string methods still give the real value.
+    """
+    def __new__(cls, value, ref):
+        obj = super().__new__(cls, value)
+        obj.ref = ref
+        return obj
+
+    def __getnewargs__(self):
+        # keeps deepcopy/pickle working with the extra ref arg
+        return (str(self), self.ref)
+
+    def __repr__(self):
+        return '<secret {}>'.format(self.ref)
+
+def _represent_secret(dumper, data):
+    return dumper.represent_scalar('!secret', data.ref)
+
+yaml.add_representer(Secret, _represent_secret)
+yaml.add_representer(Secret, _represent_secret, Dumper=yaml.SafeDumper)
+
+def expand_env_vars(text):
+    """
+    os.path.expandvars, but skips lines containing !secret
+    (YamlLoader.secret needs the unexpanded reference).
+    """
+    return ''.join(
+        line if '!secret' in line else os.path.expandvars(line)
+        for line in text.splitlines(keepends=True)
+    )
+
 def load_yaml(fp):
-    # identify and expand any env vars
+    # identify and expand any env vars (except !secret ones)
     with open(fp,"r") as f:
-       content = os.path.expandvars(f.read())
+       content = expand_env_vars(f.read())
     # turn string content into stream for loader
     stream = io.StringIO(content)
     stream.name = fp
